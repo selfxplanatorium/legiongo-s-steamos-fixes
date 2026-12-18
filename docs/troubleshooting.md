@@ -89,8 +89,23 @@ on the desktop.
    cat /sys/bus/hid/devices/0003:1A86:E31*/touchpad/linux_mode
    ```
 
-   It must be `absolute`. In `relative` mode, this touchpad sends no data at
-   all. Fix it with `sudo /etc/legion-go-s/configure.sh --force`.
+   On the tested SIPO v12 unit, it must be `absolute`: that unit sent no
+   touch data when configured relative. Reapply the setup with
+   `sudo /etc/legion-go-s/configure.sh --force` if needed. Other firmware may
+   provide relative data. The revised patch reads the active OS mode and
+   its touchpad setting at startup, so restart InputPlumber after changing
+   modes.
+
+   For a revised source build, also inspect its startup warnings:
+
+   ```bash
+   journalctl -u inputplumber -b -p warning
+   ```
+
+   SIPO below v21 and BetterLife below v15 select the relative fallback
+   even when configured absolute. Update outdated touchpad firmware rather
+   than relying on that fallback. If mode detection fails, the warning says
+   native input was kept; check that the MCU's sysfs attributes are available.
 
 3. Run the diagnostic while you touch, swipe and click the touchpad:
 
@@ -103,8 +118,8 @@ on the desktop.
    | Result | Meaning |
    |--------|---------|
    | IF2 digitizer frozen, gamepad report carries live motion | The fault this patch fixes. Recheck steps 1 and 2 |
-   | gamepad report carries motion and IF2 also changes | Your touchpad's own report works. Stock InputPlumber may handle it, and the patch may double the input. Disable the patch path, as described in the [reference](reference.md#patched-inputplumber-settings) |
-   | no touch seen in the gamepad report | The touchpad is off or in relative mode, or the diagnostic missed your touches. Recheck step 2 and run it again |
+   | gamepad report carries motion and IF2 also changes | Your touchpad's own report works. The revised patch selects one source automatically; the original release could double the input. Check which build you installed and its [mode/firmware selection](reference.md#patched-inputplumber-settings) |
+   | no touch seen in the gamepad report | IF6 has no touch data. Check the IF2 statistics too: native absolute input may still work. Otherwise recheck the active mode and run the diagnostic again |
    | touches seen without motion | The gamepad report shows the finger but no movement. This case hasn't been seen on the test unit. Open an issue with the diagnostic output |
 
 4. In Steam's game mode UI and overlay, the touchpad acts as a mouse only
@@ -114,22 +129,17 @@ on the desktop.
 
 ## The touchpad is too slow or too fast
 
-Set a gain for the touchpad movement. The default is `1.0`.
+Set sensitivity in Steam's controller layout or the application handling
+input. The revised patch passes movement without a configurable gain;
+the old gain environment variable has no effect on a revised source build.
 
-1. Create a drop-in, for example
-   `/etc/systemd/system/inputplumber.service.d/20-touchpad.conf`:
+If motion stops at the edge during a long swipe, the relative fallback may
+have reached its virtual 0 to 400 position limit. Lift your finger and touch
+again to start a new contact at the center. Updating outdated touchpad
+firmware is preferable to this approximation.
 
-   ```ini
-   [Service]
-   Environment=INPUTPLUMBER_LEGION_GO_S_GAMEPAD_TOUCHPAD_GAIN=1.5
-   ```
-
-2. Restart InputPlumber:
-
-   ```bash
-   sudo systemctl daemon-reload
-   sudo systemctl restart inputplumber
-   ```
+For the original `v0.83.1-gos1` binary, consult the
+[release's troubleshooting instructions](https://github.com/selfxplanatorium/legiongo-s-steamos-fixes/blob/v0.83.1-gos1/docs/troubleshooting.md#the-touchpad-is-too-slow-or-too-fast).
 
 ## Steam ignores gyro, touchpad or rumble
 

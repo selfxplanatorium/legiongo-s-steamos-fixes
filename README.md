@@ -1,31 +1,42 @@
 # Legion Go S controller fixes for SteamOS
 
-On SteamOS 3.9, the built-in controller of the Lenovo Legion Go S has three
-problems: the gyro barely registers in Steam, rumble never works, and the small
-touchpad does nothing. This repository fixes all three and documents what
-causes them.
+These fixes were developed on a Lenovo Legion Go S running SteamOS 3.9.5:
+the gyro barely registered in Steam, rumble never worked, and the small
+touchpad did nothing. This repository contains the fixes and documents the
+causes found on that unit.
 
 | Problem | Cause | What this repository does |
 |---------|-------|---------------------------|
 | Gyro moves less than 1 percent of what it should | InputPlumber 0.78.0, which ships with SteamOS 3.9.5, passes IMU values to Steam without scaling them | Runs InputPlumber 0.83.1, which scales them correctly |
 | Steam ignores gyro, touchpad and rumble | Steam doesn't recognize the virtual controller that SteamOS selects (`deck-uhid`) | Switches InputPlumber to the `deck` virtual controller, which Steam does recognize |
 | No rumble | The controller ships with vibration turned off. Only Lenovo's Windows app turns it on | Sends the enable command once each time the controller connects |
-| Touchpad does nothing | The touchpad's own HID report repeats one fixed frame. The real touch data arrives in the gamepad report, and InputPlumber ignores it there | Adds a small patch to InputPlumber that reads the touchpad from the gamepad report |
+| Touchpad does nothing | Outdated touchpad firmware can repeat one fixed frame on the native input path | Selects native absolute input or a gamepad-report relative fallback according to mode and firmware |
 
 ## Status
 
-Tested on one Legion Go S, model 83L3, with SteamOS 3.9.5, controller
-firmware 0.0.4.3 and touchpad firmware SIPO v12. On that unit:
+The published `v0.83.1-gos1` binary was tested on one Legion Go S, model 83L3,
+with SteamOS 3.9.5, controller firmware 0.0.4.3 and touchpad firmware SIPO v12.
+On that unit:
 
 - Touchpad movement and clicks work in Steam.
 - The virtual controller reports about 1 g at rest, which is the correct gyro
   and accelerometer scale. Gyro aiming in a game hasn't been checked.
 - Rumble works in games, including after waking from sleep.
 
-Other models (83N6, 83Q2, 83Q3) use the same controller, but nobody has tested
-them yet. Some units have a touchpad from a different supplier ("Better Life")
-whose own report works. Before you install, run the touchpad diagnostic to see
-whether your unit has the fault this patch targets:
+The source patch now includes the changes from
+[InputPlumber PR #787 through commit 66ec3b1](https://github.com/ShadowBlip/InputPlumber/pull/787/commits/66ec3b10124ea405f11dcf00a6251a1b831b1590):
+automatic mode and firmware detection, separate absolute/relative handling,
+and tests in `touchpad_test.rs`. This revision has local build and test
+validation, but has not been tested on hardware or published as a new binary
+release. Downloading `v0.83.1-gos1` still gives you the original patch; build
+from this checkout to use the revised source.
+
+Other models (83N6, 83Q2, 83Q3) use the same controller, but remain untested
+here. The InputPlumber maintainer identifies SIPO firmware below v21 and
+BetterLife firmware below v15 as incompatible with native absolute input.
+The revised patch selects a fallback for those versions and asks users to
+update their touchpad firmware. Before you install, run the diagnostic to
+see what your unit reports:
 
 ```bash
 sudo python3 -I tools/touchpad-diag.py 30
@@ -74,7 +85,9 @@ docs/                      documentation
 
 ## Upstream
 
-The touchpad patch is meant for upstream InputPlumber. Once a release with it
+The touchpad patch is being reviewed in
+[ShadowBlip/InputPlumber#787](https://github.com/ShadowBlip/InputPlumber/pull/787).
+Once a release with it
 reaches SteamOS, you won't need the patched build, and the deck-target and
 vibration fixes stay useful until SteamOS handles those as well. Related
 upstream issue:

@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- Sync the cumulative touchpad patch from InputPlumber PR #787 through
+  `66ec3b1`: detect mode and firmware automatically, preserve native
+  absolute input, and isolate the relative fallback to avoid duplicate input.
+- Select the fallback for SIPO firmware below v21 and BetterLife below v15,
+  and warn users to update their touchpad firmware.
+- Remove the driver enable/gain environment settings. Sensitivity belongs in
+  Steam or the application handling input.
+- Include the six consolidated regression tests in `touchpad_test.rs`.
+- Run tests before release builds, refuse dirty or mismatched source
+  checkouts, and reverse the patch on exit so added files do not break
+  subsequent builds.
+
+This source revision has local test/build validation but no hardware test or
+new published binary. `v0.83.1-gos1` below remains the original release.
+
 ## v0.83.1-gos1 (2026-11-04)
 
 First release.

@@ -1,60 +1,95 @@
 # InputPlumber touchpad patch
 
-`0001-legion-go-s-touchpad-from-gamepad-report.patch` makes InputPlumber read
-the Legion Go S touchpad from the gamepad report. It applies to InputPlumber
-0.83.1 and to the `main` branch as of November 2026.
+`0001-legion-go-s-touchpad-from-gamepad-report.patch` contains the cumulative
+changes from [InputPlumber PR #787](https://github.com/ShadowBlip/InputPlumber/pull/787)
+through commit `66ec3b10124ea405f11dcf00a6251a1b831b1590`.
+It applies to InputPlumber `v0.83.1`, base commit
+`b2fb40900506d329925d5a3f1bca54adf85f1279`. Compatibility with other versions
+is not assumed.
+
+The published `v0.83.1-gos1` binary contains the original patch. The revised
+source has local build and test validation, but no hardware verification or
+new binary release. Build from this checkout to use it.
 
 ## What the patch changes
 
-The patch touches two files:
+At startup, each input driver reads `os_mode` and the active
+`touchpad/linux_mode` or `touchpad/windows_mode` from the configuration HID
+interface belonging to the same USB device.
 
-- `src/drivers/legion_go_s/xinput_driver.rs`: when the gamepad report shows a
-  finger on the touchpad, the driver places a position at the center of the
-  touchpad. Each report's X and Y movement then moves that position, limited
-  to the 0 to 400 range that the existing touchpad code uses. The driver emits
-  a touchpad event whenever the finger lands, lifts or moves. A change of the
-  click bit emits a right trackpad press and a pad force value, because the
-  `deck` target needs a force value to register a click.
-- `src/input/source/hidraw/legion_go_s/xinput.rs`: adds the right trackpad
-  motion, right trackpad press and right trackpad force capabilities to the
-  gamepad source, so the composite device routes the new events.
+- Native absolute input stays on IF2. Release events retain the previous
+  coordinates if the device reports `(0, 0)` when the finger lifts.
+- Relative input uses the IF6 gamepad report. Signed deltas accumulate in a
+  virtual position bounded to 0 through 400, starting at the center for each
+  contact. Clicks also emit the simulated force needed by the `deck` target.
+- Outdated firmware selects the relative fallback even when configured
+  absolute: SIPO below v21 or BetterLife below v15. The warning asks users to
+  update their firmware to the vendor's minimum version.
+- Only the selected source advertises and emits touchpad events. If mode
+  detection fails, or the absolute-mode firmware identity is unknown, the
+  native path remains selected.
 
-On the affected units, the touchpad's own source (IF2) sends no events,
-because its report never changes. The two sources therefore don't compete.
-On a unit whose IF2 report works, both sources could send touchpad events. To
-turn off the new path there, set `INPUTPLUMBER_LEGION_GO_S_GAMEPAD_TOUCHPAD=0`.
-The [reference](../docs/reference.md#patched-inputplumber-settings) lists both
-settings.
+These changes span the driver and source files under
+`src/drivers/legion_go_s/` and `src/input/source/hidraw/legion_go_s/`.
+Regression tests live in `touchpad_test.rs` and cover source selection,
+firmware boundaries, touch/release handling, relative motion and clicks.
+
+The environment switches and driver gain setting from the original release
+are removed. Set sensitivity in Steam or the application handling input.
+Relative-to-absolute conversion has limited travel and cannot recover the
+finger's true absolute position. Firmware updates are preferable to the
+fallback. Restart InputPlumber after changing touchpad modes so detection
+runs again.
 
 ## Build the binary
 
-You need Docker and Git on an x86_64 Linux machine. The build doesn't need
-Rust installed on the host.
+You need Docker and Git on an x86_64 Linux machine. The build does not need
+Rust installed on the host. Run this from the repository root:
 
-1. From the repository root, run the build script:
+```bash
+inputplumber/build.sh
+```
 
-   ```bash
-   inputplumber/build.sh
-   ```
+The script clones InputPlumber `v0.83.1` into `build/`, checks that the source
+checkout is clean and at the requested tag, then applies the patch. It builds
+the Rust 1.92 container, runs the test suite, and compiles a release binary.
+The patch is reversed on exit, including files it added, so repeat builds
+start clean. A build failure also triggers cleanup. The script refuses to
+discard local changes in the source checkout.
 
-   The script clones InputPlumber `v0.83.1` into `build/`, applies the patch,
-   builds a container image with Rust 1.92 and the build dependencies, and
-   compiles a release binary. The first run takes about seven minutes.
+If the build is forcibly killed before cleanup, the patch may remain
+applied. Inspect `git -C build/InputPlumber status --short` and its diff.
+Only if those changes are entirely from the bundled patch, reverse it from
+the repository root before retrying:
 
-2. Check the result:
+```bash
+git -C build/InputPlumber apply --reverse --check ../../inputplumber/0001-legion-go-s-touchpad-from-gamepad-report.patch
+git -C build/InputPlumber apply --reverse ../../inputplumber/0001-legion-go-s-touchpad-from-gamepad-report.patch
+```
 
-   ```bash
-   dist/inputplumber --version
-   sha256sum dist/inputplumber
-   ```
+Check the result:
 
-   The version is `inputplumber 0.83.1`. Two clean builds of this repository
-   produced the same SHA-256 hash, so you can compare yours with the hash
-   published with the release.
+```bash
+dist/inputplumber --version
+sha256sum dist/inputplumber
+```
 
-To build against another InputPlumber release, pass its tag, for example
-`inputplumber/build.sh v0.84.0`. The script stops if the patch doesn't apply.
-Remove `build/InputPlumber` before switching tags.
+The version remains `inputplumber 0.83.1`; it does not identify which patch
+revision was built. Record the repository commit and binary checksum when
+installing a source build. The original release's checksum in the
+[changelog](../CHANGELOG.md) does not identify this revised build.
 
-The container uses a Debian-based Rust image, so the binary needs glibc 2.39
-or newer. SteamOS 3.9.5 has glibc 2.43.
+An optional tag argument selects a different InputPlumber release. It must
+have its own clean `build/InputPlumber` checkout at that tag, and the patch
+must apply. To preserve an existing checkout before trying another tag,
+move it aside first, using a destination that does not already exist:
+
+```bash
+mv build/InputPlumber build/InputPlumber.previous
+inputplumber/build.sh vX.Y.Z
+```
+
+Replace `vX.Y.Z` with the release tag you want to test. Only `v0.83.1` is
+validated here. The container uses a Debian-based Rust image; the original
+release required glibc 2.39 or newer. Check compatibility before installing
+a newly built binary on a different distribution.

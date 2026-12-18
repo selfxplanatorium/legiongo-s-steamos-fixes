@@ -57,14 +57,25 @@ version, and an informational message otherwise.
 
 ## Patched InputPlumber settings
 
-The patch reads two environment variables when InputPlumber starts. Set them
-in a drop-in for `inputplumber.service`, as shown in
-[troubleshooting](troubleshooting.md#the-touchpad-is-too-slow-or-too-fast).
+The revised source patch selects input at driver startup. It reads these
+sysfs attributes from the configuration HID sibling under the same USB device:
 
-| Variable | Default | Effect |
-|----------|---------|--------|
-| `INPUTPLUMBER_LEGION_GO_S_GAMEPAD_TOUCHPAD` | enabled | `0` turns off the gamepad-report touchpad path. Any other value, or no value, leaves it on |
-| `INPUTPLUMBER_LEGION_GO_S_GAMEPAD_TOUCHPAD_GAIN` | `1.0` | Multiplier for the touchpad movement. Must be a positive number. Invalid values fall back to `1.0` |
+| Attribute | Purpose |
+|-----------|---------|
+| `os_mode` | Selects `linux` or `windows` settings |
+| `touchpad/linux_mode`, `touchpad/windows_mode` | The active OS setting selects `absolute` or `relative` input |
+| `touchpad/manufacturer`, `touchpad/version` | In absolute mode, SIPO below v21 and BetterLife below v15 use the relative fallback |
+
+Supported absolute firmware uses IF2. Relative mode or the outdated-firmware
+exception uses IF6, with a warning. Failed mode detection and unknown
+absolute-mode firmware identities preserve native IF2 input. Mode selection
+does not update live; restart InputPlumber after changing modes.
+
+There are no driver gain or enable/disable environment settings in the
+revised patch. Set sensitivity in Steam or the application handling input.
+The old `INPUTPLUMBER_LEGION_GO_S_GAMEPAD_TOUCHPAD` and
+`INPUTPLUMBER_LEGION_GO_S_GAMEPAD_TOUCHPAD_GAIN` variables apply only to the
+original `v0.83.1-gos1` binary; they have no effect on a revised source build.
 
 ## Controller interfaces
 

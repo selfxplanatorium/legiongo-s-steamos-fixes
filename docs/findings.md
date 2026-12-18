@@ -115,10 +115,20 @@ units. InputPlumber 0.83.1 already names these fields in its gamepad report
 definition (`rpad_touching`, `rpad_tap`, `touch_x`, `touch_y`, marked
 "Deprecated"), but its driver never reads them.
 
-The patch in `inputplumber/` turns those fields into right trackpad events.
+The original patch released as `v0.83.1-gos1` turns those fields into right
+trackpad events.
 Each touch starts at the center of the touchpad, the movement values shift the
 position within the 0 to 400 range, and a click produces a trackpad press.
 With the patched build, touchpad movement and clicks worked in Steam.
+
+The current source patch includes the later upstream review changes: mode
+and firmware detection, separate absolute and relative handling, and one
+active touchpad source. The maintainer specifies SIPO below v21 and
+BetterLife below v15 as incompatible with native absolute input. Those
+versions select the fallback and produce a firmware-update warning. The
+revised source has local build/test validation; the hardware measurements
+on this page still describe the original build. See the
+[patch notes](../inputplumber/README.md) for current behavior.
 
 ### What didn't help
 

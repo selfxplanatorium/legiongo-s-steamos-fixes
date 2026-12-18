@@ -1,181 +1,582 @@
-From e433ef920afd8ad876321c90dbb414cd1f5b7d3d Mon Sep 17 00:00:00 2001
-From: selfxplanatorium <110287336+selfxplanatorium@users.noreply.github.com>
-Date: Wed, 4 Nov 2026 00:45:16 +0100
-Subject: [PATCH] fix(Legion Go S): read touchpad input from the gamepad report
-
-On my Legion Go S (83L3, controller firmware 0.0.4.3, SIPO touchpad
-firmware v12) the touchpad does nothing under InputPlumber. IF2 does send
-report 0x31 while a finger is on the pad, but every report is the same:
-x=400, y=256, scan time 8, tip switch and buttons 0. Since nothing ever
-changes, the touchpad driver never emits an event.
-
-The live data shows up in the gamepad report on IF6 instead. Byte 8 bit 0
-is set while a finger is down, byte 9 bit 0 is set on click, and bytes 10
-and 11 carry signed X/Y movement for each report. XInputDataReport already
-defines these fields (rpad_touching, rpad_tap, touch_x, touch_y), but the
-driver doesn't read them.
-
-This translates them into right touchpad events. A touch starts at the pad
-center and the deltas move the position within 0..=PAD_MOTION_MAX. The
-click bit drives RPadPress along with the simulated pad force the deck
-target needs to register a click. The gamepad source now advertises the
-touchpad motion, press and force capabilities so the composite device
-routes them.
-
-Units where the IF2 report works could get input from both paths, so
-INPUTPLUMBER_LEGION_GO_S_GAMEPAD_TOUCHPAD=0 turns this one off.
-INPUTPLUMBER_LEGION_GO_S_GAMEPAD_TOUCHPAD_GAIN scales the deltas
-(default 1.0).
-
-Tested on SteamOS 3.9.5 with the deck target. Touchpad movement and clicks
-work in Steam.
-
-Claude helped trace the problem (raw HID captures and decoding the report
-descriptor) and wrote the code in this commit. I reviewed the change and
-tested it by hand on my device.
-
-Co-developed-by: Claude Opus 5.5
----
- src/drivers/legion_go_s/xinput_driver.rs      | 94 ++++++++++++++++++-
- src/input/source/hidraw/legion_go_s/xinput.rs |  8 +-
- 2 files changed, 98 insertions(+), 4 deletions(-)
-
-diff --git a/src/drivers/legion_go_s/xinput_driver.rs b/src/drivers/legion_go_s/xinput_driver.rs
-index 5e3e80a..9804e58 100644
---- a/src/drivers/legion_go_s/xinput_driver.rs
-+++ b/src/drivers/legion_go_s/xinput_driver.rs
-@@ -5,13 +5,18 @@ use packed_struct::PackedStruct;
+diff --git a/src/drivers/legion_go_s/hid_report.rs b/src/drivers/legion_go_s/hid_report.rs
+index 7f3813c..69b6aeb 100644
+--- a/src/drivers/legion_go_s/hid_report.rs
++++ b/src/drivers/legion_go_s/hid_report.rs
+@@ -30,7 +30,7 @@ impl OutputReportType {
+ }
  
+ //XInputData
+-#[derive(PackedStruct, Debug, Copy, Clone, PartialEq)]
++#[derive(PackedStruct, Debug, Default, Copy, Clone, PartialEq)]
+ #[packed_struct(bit_numbering = "msb0", size_bytes = "32")]
+ pub struct XInputDataReport {
+     // byte 0
+@@ -90,10 +90,11 @@ pub struct XInputDataReport {
+     #[packed_field(bytes = "7")]
+     pub r_stick_y: i8,
+     // byte 8
+-    #[packed_field(bits = "71")] // Deprecated
++    // Used only by the relative fallback; native ABS input comes from IF2.
++    #[packed_field(bits = "71")]
+     pub rpad_touching: bool,
+     // byte 9
+-    #[packed_field(bits = "79")] // Deprecated
++    #[packed_field(bits = "79")]
+     pub rpad_tap: bool,
+     // byte 10
+     #[packed_field(bytes = "10")]
+diff --git a/src/drivers/legion_go_s/mod.rs b/src/drivers/legion_go_s/mod.rs
+index a5591a6..a267150 100644
+--- a/src/drivers/legion_go_s/mod.rs
++++ b/src/drivers/legion_go_s/mod.rs
+@@ -3,6 +3,7 @@ use std::f64::consts::PI;
+ pub mod event;
+ pub mod hid_report;
+ pub mod imu_driver;
++mod touchpad;
+ pub mod touchpad_driver;
+ pub mod xinput_driver;
+ 
+diff --git a/src/drivers/legion_go_s/touchpad.rs b/src/drivers/legion_go_s/touchpad.rs
+new file mode 100644
+index 0000000..2e58c17
+--- /dev/null
++++ b/src/drivers/legion_go_s/touchpad.rs
+@@ -0,0 +1,172 @@
++use std::{error::Error, fs, io};
++
++use crate::udev::device::UdevDevice;
++
++use super::{
++    event::{
++        AxisEvent, BinaryInput, ButtonEvent, Event, TouchAxisInput, TriggerEvent, TriggerInput,
++    },
++    hid_report::{TouchpadDataReport, XInputDataReport},
++    PAD_FORCE_NORMAL, PAD_MOTION_MAX,
++};
++
++#[derive(Debug, Default, PartialEq, Eq)]
++pub(super) enum TouchpadSource {
++    /// Keep the native absolute report when mode detection is unavailable.
++    #[default]
++    Native,
++    Gamepad,
++}
++
++impl TouchpadSource {
++    /// The configuration interface is a sibling of the input interfaces, not
++    /// an ancestor. Restrict discovery to this controller's USB device so a
++    /// second connected controller cannot supply its configuration.
++    pub(super) fn detect(device: &UdevDevice) -> Result<Self, Box<dyn Error + Send + Sync>> {
++        let device = device.get_device()?;
++        let usb = device
++            .parent_with_subsystem_devtype("usb", "usb_device")?
++            .ok_or("Legion Go S USB parent not found")?;
++        let mut enumerator = udev::Enumerator::new()?;
++        enumerator.match_subsystem("hid")?;
++        enumerator.match_parent(&usb)?;
++        for sibling in enumerator.scan_devices()? {
++            let path = sibling.syspath();
++            if !path.join("os_mode").exists() {
++                continue;
++            }
++            return Self::from_attributes(|attribute| fs::read_to_string(path.join(attribute)))
++                .map_err(Into::into);
++        }
++        Err("Legion Go S mode attributes not found".into())
++    }
++
++    fn from_attributes(read: impl Fn(&str) -> io::Result<String>) -> io::Result<Self> {
++        let os_mode = read("os_mode")?;
++        let attribute = match os_mode.trim() {
++            "linux" => "touchpad/linux_mode",
++            "windows" => "touchpad/windows_mode",
++            other => {
++                return Err(io::Error::new(
++                    io::ErrorKind::InvalidData,
++                    format!("Unknown Legion Go S OS mode: {other}"),
++                ));
++            }
++        };
++        let mode = read(attribute)?;
++        match mode.trim() {
++            "relative" => {
++                log::warn!(
++                    "Legion Go S touchpad is in relative mode; using gamepad-report \
++                     REL-to-ABS fallback with limited travel"
++                );
++                Ok(Self::Gamepad)
++            }
++            "absolute" => {
++                // Older firmware does not support native absolute input:
++                // SIPO needs v21 or newer, BetterLife needs v15 or newer.
++                let manufacturer = read("touchpad/manufacturer").unwrap_or_default();
++                let version = read("touchpad/version").unwrap_or_default();
++                let minimum_version = match manufacturer.trim() {
++                    "SIPO" => 21,
++                    "BetterLife" => 15,
++                    _ => return Ok(Self::Native),
++                };
++                let Ok(version) = version.trim().parse::<u8>() else {
++                    return Ok(Self::Native);
++                };
++                if version < minimum_version {
++                    log::warn!(
++                        "Legion Go S {} touchpad firmware v{version} is out of date; \
++                         update your touchpad firmware to v{minimum_version} or newer. \
++                         Using gamepad-report REL-to-ABS fallback",
++                        manufacturer.trim()
++                    );
++                    return Ok(Self::Gamepad);
++                }
++                Ok(Self::Native)
++            }
++            other => Err(io::Error::new(
++                io::ErrorKind::InvalidData,
++                format!("Unknown Legion Go S touchpad mode: {other}"),
++            )),
++        }
++    }
++}
++
++/// Interpret native absolute coordinates without synthesizing position.
++pub(super) fn translate_absolute(
++    state: &TouchpadDataReport,
++    old_state: &TouchpadDataReport,
++) -> Option<TouchAxisInput> {
++    if !state.tip_switch && !old_state.tip_switch {
++        return None;
++    }
++    if state.touch_x == old_state.touch_x
++        && state.touch_y == old_state.touch_y
++        && state.tip_switch == old_state.tip_switch
++    {
++        return None;
++    }
++    let mut pos = (state.touch_x, state.touch_y);
++    if !state.tip_switch && pos == (0, 0) {
++        pos = (old_state.touch_x, old_state.touch_y);
++    }
++    Some(TouchAxisInput {
++        index: 0,
++        is_touching: state.tip_switch,
++        x: pos.0,
++        y: pos.1,
++    })
++}
++
++/// State is needed only for relative input: each report is a movement, not
++/// a position. The bounded virtual pad is necessarily less precise than ABS.
++#[derive(Default)]
++pub(super) struct RelativeTouchpad {
++    pos: (i32, i32),
++}
++
++impl RelativeTouchpad {
++    pub(super) fn translate(
++        &mut self,
++        state: &XInputDataReport,
++        old_state: &XInputDataReport,
++    ) -> Vec<Event> {
++        let mut events = Vec::new();
++        let old_pos = self.pos;
++        if state.rpad_touching {
++            if !old_state.rpad_touching {
++                // Relative input has no initial position. Centering gives
++                // the new contact room to move in either direction.
++                self.pos = (PAD_MOTION_MAX as i32 / 2, PAD_MOTION_MAX as i32 / 2);
++            }
++            self.pos.0 = (self.pos.0 + i32::from(state.touch_x)).clamp(0, PAD_MOTION_MAX as i32);
++            self.pos.1 = (self.pos.1 + i32::from(state.touch_y)).clamp(0, PAD_MOTION_MAX as i32);
++        }
++        if state.rpad_touching != old_state.rpad_touching
++            || (state.rpad_touching && self.pos != old_pos)
++        {
++            events.push(Event::Axis(AxisEvent::Touchpad(TouchAxisInput {
++                index: 0,
++                is_touching: state.rpad_touching,
++                x: self.pos.0 as u16,
++                y: self.pos.1 as u16,
++            })));
++        }
++        if state.rpad_tap != old_state.rpad_tap {
++            events.push(Event::Button(ButtonEvent::RPadPress(BinaryInput {
++                pressed: state.rpad_tap,
++            })));
++            // The deck target needs simulated force to produce a click.
++            events.push(Event::Trigger(TriggerEvent::RpadForce(TriggerInput {
++                value: PAD_FORCE_NORMAL * u8::from(state.rpad_tap),
++            })));
++        }
++        events
++    }
++}
++
++#[cfg(test)]
++#[path = "touchpad_test.rs"]
++mod tests;
+diff --git a/src/drivers/legion_go_s/touchpad_driver.rs b/src/drivers/legion_go_s/touchpad_driver.rs
+index 2dba18f..4b87421 100644
+--- a/src/drivers/legion_go_s/touchpad_driver.rs
++++ b/src/drivers/legion_go_s/touchpad_driver.rs
+@@ -3,11 +3,12 @@ use std::{error::Error, ffi::CString};
+ use hidapi::HidDevice;
+ use packed_struct::PackedStruct;
+ 
++use crate::udev::device::UdevDevice;
++
  use super::{
-     event::{
--        AxisEvent, BinaryInput, ButtonEvent, Event, JoyAxisInput, OutputEvent, TriggerEvent,
--        TriggerInput,
-+        AxisEvent, BinaryInput, ButtonEvent, Event, JoyAxisInput, OutputEvent, TouchAxisInput,
-+        TriggerEvent, TriggerInput,
-     },
-     hid_report::{RumbleOutputDataReport, XInputDataReport},
--    GAMEPAD_TIMEOUT, GP_IID, PIDS, VID, XINPUT_PACKET_SIZE,
-+    GAMEPAD_TIMEOUT, GP_IID, PAD_FORCE_NORMAL, PAD_MOTION_MAX, PIDS, VID, XINPUT_PACKET_SIZE,
+-    event::{
+-        AxisEvent, BinaryInput, ButtonEvent, Event, TouchAxisInput, TriggerEvent, TriggerInput,
+-    },
++    event::{AxisEvent, BinaryInput, ButtonEvent, Event, TriggerEvent, TriggerInput},
+     hid_report::TouchpadDataReport,
++    touchpad::{translate_absolute, TouchpadSource},
+     PAD_FORCE_NORMAL, PIDS, TOUCHPAD_TIMEOUT, TOUCH_PACKET_SIZE, TOUCH_REPORT_ID, TP_IID, VID,
  };
  
-+/// Environment variable that disables the gamepad-report touchpad path ("0").
-+const GAMEPAD_TOUCHPAD_ENV: &str = "INPUTPLUMBER_LEGION_GO_S_GAMEPAD_TOUCHPAD";
-+/// Environment variable with a multiplier for the touchpad deltas (default 1.0).
-+const GAMEPAD_TOUCHPAD_GAIN_ENV: &str = "INPUTPLUMBER_LEGION_GO_S_GAMEPAD_TOUCHPAD_GAIN";
+@@ -18,10 +19,13 @@ pub struct TouchpadDriver {
+     touchpad_state: Option<TouchpadDataReport>,
+ 
+     filtered_events: Vec<Event>,
++    /// Suppress the native report when the gamepad owns touchpad input.
++    enabled: bool,
+ }
+ 
+ impl TouchpadDriver {
+-    pub fn new(path: String) -> Result<Self, Box<dyn Error + Send + Sync>> {
++    pub fn new(device_info: UdevDevice) -> Result<Self, Box<dyn Error + Send + Sync>> {
++        let path = device_info.devnode();
+         let fmtpath = path.clone();
+         let path = CString::new(path)?;
+         let api = hidapi::HidApi::new()?;
+@@ -34,10 +38,12 @@ impl TouchpadDriver {
+         {
+             return Err(format!("Device '{fmtpath}' is not a Legion Go S Controller").into());
+         }
++        let source = TouchpadSource::detect(&device_info).unwrap_or_default();
+         Ok(Self {
+             device,
+             touchpad_state: None,
+             filtered_events: vec![],
++            enabled: source == TouchpadSource::Native,
+         })
+     }
+ 
+@@ -46,6 +52,10 @@ impl TouchpadDriver {
+         self.filtered_events = events;
+     }
+ 
++    pub fn touchpad_enabled(&self) -> bool {
++        self.enabled
++    }
 +
- pub struct XInputDriver {
-     /// HIDRAW device instance
-     device: HidDevice,
-@@ -19,6 +24,16 @@ pub struct XInputDriver {
+     fn is_filtered(&self, event: &Event) -> bool {
+         self.filtered_events.iter().any(|f| f.variant_eq(event))
+     }
+@@ -63,7 +73,7 @@ impl TouchpadDriver {
+         let bytes_read = self.device.read_timeout(&mut buf[..], TOUCHPAD_TIMEOUT)?;
+         let report_id = buf[0];
+ 
+-        if bytes_read == TOUCH_PACKET_SIZE && report_id == TOUCH_REPORT_ID {
++        if self.enabled && bytes_read == TOUCH_PACKET_SIZE && report_id == TOUCH_REPORT_ID {
+             events = match self.handle_touch_report(buf) {
+                 Ok(events) => events,
+                 Err(e) => {
+@@ -116,10 +126,14 @@ impl TouchpadDriver {
+             return events;
+         };
+ 
+-        // Translate state changes into events if they have changed
+-        let Some(old_state) = old_state else {
+-            return events;
+-        };
++        // A first report may already contain a touch or click.
++        let old_state = old_state.unwrap_or(TouchpadDataReport {
++            tip_switch: false,
++            touch_x: 0,
++            touch_y: 0,
++            pressed: false,
++            ..state
++        });
+ 
+         // Binary events
+         if state.pressed != old_state.pressed {
+@@ -140,20 +154,8 @@ impl TouchpadDriver {
+             );
+         }
+ 
+-        // Axis events
+-        if state.touch_x != old_state.touch_x
+-            || state.touch_y != old_state.touch_y
+-            || state.tip_switch != old_state.tip_switch
+-        {
+-            self.emit(
+-                &mut events,
+-                Event::Axis(AxisEvent::Touchpad(TouchAxisInput {
+-                    index: 0,
+-                    is_touching: state.tip_switch,
+-                    x: state.touch_x,
+-                    y: state.touch_y,
+-                })),
+-            );
++        if let Some(input) = translate_absolute(&state, &old_state) {
++            self.emit(&mut events, Event::Axis(AxisEvent::Touchpad(input)));
+         }
+         events
+     }
+diff --git a/src/drivers/legion_go_s/touchpad_test.rs b/src/drivers/legion_go_s/touchpad_test.rs
+new file mode 100644
+index 0000000..7ba6fd4
+--- /dev/null
++++ b/src/drivers/legion_go_s/touchpad_test.rs
+@@ -0,0 +1,135 @@
++use packed_struct::PackedStruct;
++
++use super::*;
++
++fn source(os: &str, mode: &str, manufacturer: &str, version: &str) -> io::Result<TouchpadSource> {
++    TouchpadSource::from_attributes(|attribute| {
++        let value = match attribute {
++            "os_mode" => os,
++            "touchpad/linux_mode" if os.trim() == "linux" => mode,
++            "touchpad/windows_mode" if os.trim() == "windows" => mode,
++            "touchpad/manufacturer" => manufacturer,
++            "touchpad/version" => version,
++            _ => return Err(io::ErrorKind::NotFound.into()),
++        };
++        Ok(value.to_string())
++    })
++}
++
++#[test]
++fn selects_source_by_active_mode_and_firmware() {
++    use TouchpadSource::{Gamepad, Native};
++
++    for (os, mode, manufacturer, version, expected) in [
++        ("linux\n", "absolute\n", "SIPO\n", "20\n", Gamepad),
++        ("linux", "absolute", "SIPO", "21", Native),
++        ("windows", "absolute", "BetterLife", "14", Gamepad),
++        ("windows", "absolute", "BetterLife", "15", Native),
++        ("linux", "relative", "SIPO", "21", Gamepad),
++        ("windows", "relative", "BetterLife", "15", Gamepad),
++        ("linux", "absolute", "Unknown", "1", Native),
++        ("linux", "absolute", "SIPO", "invalid", Native),
++        ("linux", "absolute", "SIPO", "", Native),
++    ] {
++        assert_eq!(
++            source(os, mode, manufacturer, version).unwrap(),
++            expected,
++            "{os} {mode} {manufacturer} {version}"
++        );
++    }
++}
++
++#[test]
++fn missing_or_unknown_modes_do_not_guess_relative() {
++    assert!(source("other", "relative", "SIPO", "12").is_err());
++    assert!(source("linux", "other", "SIPO", "12").is_err());
++    assert!(TouchpadSource::from_attributes(|_| Err(io::ErrorKind::NotFound.into())).is_err());
++    assert_eq!(TouchpadSource::default(), TouchpadSource::Native);
++}
++
++fn absolute(touching: bool, x: u16, y: u16) -> TouchpadDataReport {
++    let mut report = TouchpadDataReport::unpack(&[0; 10]).unwrap();
++    report.tip_switch = touching;
++    report.touch_x = x;
++    report.touch_y = y;
++    report
++}
++
++#[test]
++fn absolute_touch_preserves_coordinates_through_release() {
++    let idle = absolute(false, 0, 0);
++    for (x, y) in [(390, 25), (0, 0)] {
++        let down = absolute(true, x, y);
++        let event = translate_absolute(&down, &idle).unwrap();
++        assert_eq!((event.x, event.y, event.is_touching), (x, y, true));
++        let up = translate_absolute(&idle, &down).unwrap();
++        assert_eq!((up.x, up.y, up.is_touching), (x, y, false));
++        assert!(translate_absolute(&down, &down).is_none());
++    }
++    assert!(translate_absolute(&idle, &idle).is_none());
++    // The known frozen frame must not cause phantom motion.
++    assert!(translate_absolute(&absolute(false, 400, 256), &idle).is_none());
++}
++
++fn gamepad(touching: bool, tap: bool, dx: i8, dy: i8) -> XInputDataReport {
++    let mut buf = [0; 32];
++    buf[8] = u8::from(touching);
++    buf[9] = u8::from(tap);
++    buf[10] = dx as u8;
++    buf[11] = dy as u8;
++    XInputDataReport::unpack(&buf).unwrap()
++}
++
++fn motion(events: &[Event]) -> (u16, u16, bool) {
++    events
++        .iter()
++        .find_map(|event| match event {
++            Event::Axis(AxisEvent::Touchpad(input)) => Some((input.x, input.y, input.is_touching)),
++            _ => None,
++        })
++        .expect("touch motion event")
++}
++
++#[test]
++fn relative_touch_accumulates_repeated_deltas_and_retains_release_position() {
++    let mut pad = RelativeTouchpad::default();
++    let idle = gamepad(false, false, 0, 0);
++    let down = gamepad(true, false, 0, 0);
++    let moving = gamepad(true, false, 5, -3);
++
++    assert_eq!(motion(&pad.translate(&down, &idle)), (200, 200, true));
++    assert!(pad.translate(&down, &down).is_empty());
++    assert_eq!(motion(&pad.translate(&moving, &down)), (205, 197, true));
++    assert_eq!(motion(&pad.translate(&moving, &moving)), (210, 194, true));
++    assert_eq!(motion(&pad.translate(&idle, &moving)), (210, 194, false));
++    assert!(pad.translate(&idle, &idle).is_empty());
++}
++
++#[test]
++fn relative_motion_clamps_and_new_contact_recenters() {
++    let mut pad = RelativeTouchpad::default();
++    let idle = gamepad(false, false, 0, 0);
++    let moving = gamepad(true, false, 127, -128);
++    pad.translate(&moving, &idle);
++    assert_eq!(motion(&pad.translate(&moving, &moving)), (400, 0, true));
++    assert!(pad.translate(&moving, &moving).is_empty());
++    pad.translate(&idle, &moving);
++    let down = gamepad(true, false, 0, 0);
++    assert_eq!(motion(&pad.translate(&down, &idle)), (200, 200, true));
++}
++
++#[test]
++fn relative_click_and_force_work_without_motion() {
++    let mut pad = RelativeTouchpad::default();
++    let idle = gamepad(false, false, 0, 0);
++    let click = gamepad(false, true, 0, 0);
++    for (state, old, pressed, force) in [
++        (&click, &idle, true, PAD_FORCE_NORMAL),
++        (&idle, &click, false, 0),
++    ] {
++        let events = pad.translate(state, old);
++        assert!(
++            matches!(&events[..], [Event::Button(ButtonEvent::RPadPress(input)), Event::Trigger(TriggerEvent::RpadForce(trigger))] if input.pressed == pressed && trigger.value == force)
++        );
++    }
++}
+diff --git a/src/drivers/legion_go_s/xinput_driver.rs b/src/drivers/legion_go_s/xinput_driver.rs
+index 5e3e80a..59d42a4 100644
+--- a/src/drivers/legion_go_s/xinput_driver.rs
++++ b/src/drivers/legion_go_s/xinput_driver.rs
+@@ -3,12 +3,15 @@ use std::{error::Error, ffi::CString};
+ use hidapi::HidDevice;
+ use packed_struct::PackedStruct;
+ 
++use crate::udev::device::UdevDevice;
++
+ use super::{
+     event::{
+         AxisEvent, BinaryInput, ButtonEvent, Event, JoyAxisInput, OutputEvent, TriggerEvent,
+         TriggerInput,
+     },
+     hid_report::{RumbleOutputDataReport, XInputDataReport},
++    touchpad::{RelativeTouchpad, TouchpadSource},
+     GAMEPAD_TIMEOUT, GP_IID, PIDS, VID, XINPUT_PACKET_SIZE,
+ };
+ 
+@@ -19,10 +22,14 @@ pub struct XInputDriver {
      xinput_state: Option<XInputDataReport>,
  
      filtered_events: Vec<Event>,
 +
-+    /// Whether touchpad data from the gamepad report is translated.
-+    /// On some SIPO touchpad firmware the touchpad interface (IF2) only
-+    /// repeats a frozen absolute frame, while the gamepad report carries live
-+    /// touch, tap and relative motion data in bytes 8-11.
-+    pad_enabled: bool,
-+    /// Multiplier applied to the relative touchpad deltas.
-+    pad_gain: f64,
-+    /// Synthesized absolute touchpad position in the 0..=PAD_MOTION_MAX range.
-+    pad_pos: (f64, f64),
++    /// Present only when this controller needs gamepad-report relative input.
++    touchpad: Option<RelativeTouchpad>,
  }
  
  impl XInputDriver {
-@@ -35,10 +50,23 @@ impl XInputDriver {
+-    pub fn new(path: String) -> Result<Self, Box<dyn Error + Send + Sync>> {
++    pub fn new(device_info: UdevDevice) -> Result<Self, Box<dyn Error + Send + Sync>> {
++        let path = device_info.devnode();
+         let fmtpath = path.clone();
+         let path = CString::new(path)?;
+         let api = hidapi::HidApi::new()?;
+@@ -35,10 +42,17 @@ impl XInputDriver {
          {
              return Err(format!("Device '{fmtpath}' is not a Legion Go S Controller").into());
          }
-+        let pad_enabled = std::env::var(GAMEPAD_TOUCHPAD_ENV)
-+            .map(|v| v != "0")
-+            .unwrap_or(true);
-+        let pad_gain = std::env::var(GAMEPAD_TOUCHPAD_GAIN_ENV)
-+            .ok()
-+            .and_then(|v| v.parse::<f64>().ok())
-+            .filter(|g| g.is_finite() && *g > 0.0)
-+            .unwrap_or(1.0);
-+        log::debug!("Gamepad report touchpad enabled: {pad_enabled}, gain: {pad_gain}");
++        let source = TouchpadSource::detect(&device_info).unwrap_or_else(|e| {
++            log::warn!("Unable to detect Legion Go S touchpad mode: {e}; keeping native input");
++            Default::default()
++        });
++        let touchpad = (source == TouchpadSource::Gamepad).then(RelativeTouchpad::default);
 +
          Ok(Self {
              device,
              xinput_state: None,
              filtered_events: vec![],
-+            pad_enabled,
-+            pad_gain,
-+            pad_pos: (PAD_MOTION_MAX / 2.0, PAD_MOTION_MAX / 2.0),
++            touchpad,
          })
      }
  
-@@ -318,6 +346,66 @@ impl XInputDriver {
-             );
-         }
- 
-+        if self.pad_enabled {
-+            self.translate_touchpad(&state, &old_state, &mut events);
-+        }
-+
-         events
+@@ -47,6 +61,10 @@ impl XInputDriver {
+         self.filtered_events = events;
      }
-+
-+    /// Translate the touchpad fields of the gamepad report (touching flag,
-+    /// tap/click flag and signed relative deltas) into absolute touchpad
-+    /// events. Each touch starts at the pad center and the deltas move the
-+    /// position, clamped to the pad range.
-+    fn translate_touchpad(
-+        &mut self,
-+        state: &XInputDataReport,
-+        old_state: &XInputDataReport,
-+        events: &mut Vec<Event>,
-+    ) {
-+        let touching = state.rpad_touching;
-+        let was_touching = old_state.rpad_touching;
-+        let mut moved = false;
-+
-+        if touching {
-+            if !was_touching {
-+                self.pad_pos = (PAD_MOTION_MAX / 2.0, PAD_MOTION_MAX / 2.0);
-+            }
-+            let dx = state.touch_x as f64 * self.pad_gain;
-+            let dy = state.touch_y as f64 * self.pad_gain;
-+            if dx != 0.0 || dy != 0.0 {
-+                self.pad_pos.0 = (self.pad_pos.0 + dx).clamp(0.0, PAD_MOTION_MAX);
-+                self.pad_pos.1 = (self.pad_pos.1 + dy).clamp(0.0, PAD_MOTION_MAX);
-+                moved = true;
-+            }
-+        }
-+
-+        if touching != was_touching || moved {
-+            self.emit(
-+                events,
-+                Event::Axis(AxisEvent::Touchpad(TouchAxisInput {
-+                    index: 0,
-+                    is_touching: touching,
-+                    x: self.pad_pos.0.round() as u16,
-+                    y: self.pad_pos.1.round() as u16,
-+                })),
-+            );
-+        }
-+
-+        if state.rpad_tap != old_state.rpad_tap {
-+            self.emit(
-+                events,
-+                Event::Button(ButtonEvent::RPadPress(BinaryInput {
-+                    pressed: state.rpad_tap,
-+                })),
-+            );
-+            // The deck target needs a force value to produce a click.
-+            self.emit(
-+                events,
-+                Event::Trigger(TriggerEvent::RpadForce(TriggerInput {
-+                    value: PAD_FORCE_NORMAL * state.rpad_tap as u8,
-+                })),
-+            );
-+        }
+ 
++    pub fn touchpad_enabled(&self) -> bool {
++        self.touchpad.is_some()
 +    }
++
+     fn is_filtered(&self, event: &Event) -> bool {
+         self.filtered_events.iter().any(|f| f.variant_eq(event))
+     }
+@@ -113,7 +131,16 @@ impl XInputDriver {
+         let old_input_state = self.update_xinput_state(input_report);
+ 
+         // Translate the state into a stream of input events
+-        let events = self.translate_xinput(old_input_state);
++        let mut events = self.translate_xinput(old_input_state);
++        if let Some(touchpad) = &mut self.touchpad {
++            // Process even the first report so a finger/click held at startup
++            // is not lost. Relative movement must also process identical reports.
++            let old_state = old_input_state.unwrap_or_default();
++            let touch_events = touchpad.translate(&input_report, &old_state);
++            for event in touch_events {
++                self.emit(&mut events, event);
++            }
++        }
+ 
+         Ok(events)
+     }
+diff --git a/src/input/source/hidraw/legion_go_s/touchpad.rs b/src/input/source/hidraw/legion_go_s/touchpad.rs
+index 2975641..684a974 100644
+--- a/src/input/source/hidraw/legion_go_s/touchpad.rs
++++ b/src/input/source/hidraw/legion_go_s/touchpad.rs
+@@ -20,7 +20,7 @@ impl LegionGoSTouchpadController {
+     /// Create a new Legion controller source device with the given udev
+     /// device information
+     pub fn new(device_info: UdevDevice) -> Result<Self, Box<dyn Error + Send + Sync>> {
+-        let driver = TouchpadDriver::new(device_info.devnode())?;
++        let driver = TouchpadDriver::new(device_info)?;
+         Ok(Self { driver })
+     }
  }
+@@ -44,7 +44,11 @@ impl SourceInputDevice for LegionGoSTouchpadController {
+     }
+ 
+     fn get_capabilities(&self) -> Result<Vec<Capability>, InputError> {
+-        Ok(CAPABILITIES.into())
++        if self.driver.touchpad_enabled() {
++            Ok(CAPABILITIES.into())
++        } else {
++            Ok(Vec::new())
++        }
+     }
+ }
+ 
 diff --git a/src/input/source/hidraw/legion_go_s/xinput.rs b/src/input/source/hidraw/legion_go_s/xinput.rs
-index f042bd1..46a7091 100644
+index f042bd1..86c5345 100644
 --- a/src/input/source/hidraw/legion_go_s/xinput.rs
 +++ b/src/input/source/hidraw/legion_go_s/xinput.rs
 @@ -15,7 +15,10 @@ use crate::{
@@ -190,7 +591,31 @@ index f042bd1..46a7091 100644
          event::native::NativeEvent,
          output_capability::{Haptic, OutputCapability},
          output_event::OutputEvent,
-@@ -327,4 +330,7 @@ pub const CAPABILITIES: &[Capability] = &[
+@@ -39,7 +42,7 @@ impl LegionGoSXInputController {
+     /// Create a new Legion controller source device with the given udev
+     /// device information
+     pub fn new(device_info: UdevDevice) -> Result<Self, Box<dyn Error + Send + Sync>> {
+-        let driver = XInputDriver::new(device_info.devnode())?;
++        let driver = XInputDriver::new(device_info)?;
+         Ok(Self {
+             driver,
+             ff_evdev_effects: HashMap::new(),
+@@ -209,7 +212,13 @@ impl SourceInputDevice for LegionGoSXInputController {
+     }
+ 
+     fn get_capabilities(&self) -> Result<Vec<Capability>, InputError> {
+-        Ok(CAPABILITIES.into())
++        Ok(CAPABILITIES
++            .iter()
++            .filter(|cap| {
++                self.driver.touchpad_enabled() || !super::touchpad::CAPABILITIES.contains(cap)
++            })
++            .cloned()
++            .collect())
+     }
+ }
+ 
+@@ -327,4 +336,7 @@ pub const CAPABILITIES: &[Capability] = &[
      Capability::Gamepad(Gamepad::Button(GamepadButton::West)),
      Capability::Gamepad(Gamepad::Trigger(GamepadTrigger::LeftTrigger)),
      Capability::Gamepad(Gamepad::Trigger(GamepadTrigger::RightTrigger)),
@@ -198,6 +623,3 @@ index f042bd1..46a7091 100644
 +    Capability::Touchpad(Touchpad::RightPad(Touch::Button(TouchButton::Press))),
 +    Capability::Touchpad(Touchpad::RightPad(Touch::Motion)),
  ];
--- 
-2.53.0
-

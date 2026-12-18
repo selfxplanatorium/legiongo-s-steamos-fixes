@@ -37,6 +37,12 @@ You need:
 
 The installer refuses to run on other hardware unless you set `FORCE=1`.
 
+The published `v0.83.1-gos1` binary is the original hardware-tested build.
+The current source patch contains the upstream review changes and must be
+built separately; it has local test/build validation but no hardware test
+yet. The binary version remains `0.83.1` in both cases. See
+[patch and build details](../inputplumber/README.md) before choosing a build.
+
 ## Install the fixes
 
 Run these steps in Konsole in Desktop Mode, or over SSH.
@@ -141,9 +147,10 @@ for the touchpad fix:
 - If the new release includes it, [uninstall the fixes](#uninstall-the-fixes).
   Keep `configure.sh` and `deck-target.sh` only if SteamOS still lacks working
   rumble or the `deck` target.
-- If it doesn't, rebuild the patch for the new version with
-  `inputplumber/build.sh vX.Y.Z` (replace `vX.Y.Z` with the release tag) and
-  run `sudo ./install.sh` again.
+- If it doesn't, follow the [build guide](../inputplumber/README.md#build-the-binary)
+  to prepare a clean checkout for the new version, build with
+  `inputplumber/build.sh vX.Y.Z` (replace `vX.Y.Z` with the release tag), and
+  run `sudo ./install.sh` again. The build stops if the patch is incompatible.
 
 A factory reset removes everything under `/etc` and `/opt`. Run the installer
 again afterwards.
